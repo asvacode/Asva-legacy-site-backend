@@ -1,18 +1,17 @@
-from decimal import Decimal, InvalidOperation
-
 from django.shortcuts import get_object_or_404
 from rest_framework import generics, permissions, status
 from . import services
-from asva_backend.settings import PAYSTACK_SECRET_KEY
 from rest_framework.response import Response
-from django.contrib.auth.models import User
 from rest_framework.views import APIView
-from django.db import IntegrityError
 
-from .models import AdminNotification, Payment, PaymentClaim
-from accounts.models import UserProfile
-from .serializers import AdminNotificationSerializer, PaymentClaimCreateSerializer, PaymentClaimListSerializer
-from .utils import translate_payment_channel, translate_paystack_status
+from .models import AdminNotification, Order, Payment, PaymentClaim
+from .serializers import (
+    AdminNotificationSerializer,
+    OrderCreateSerializer,
+    PaymentClaimCreateSerializer,
+    PaymentClaimListSerializer,
+    PaymentInitializeSerializer,
+)
 
 
 class CreatePaymentClaimView(generics.CreateAPIView):
@@ -102,99 +101,122 @@ class AdminNotificationReadView(APIView):
         return Response(status=status.HTTP_200_OK)
     
     
+class CreateOrderView(APIView):
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request, *args, **kwargs):
+        serializer = OrderCreateSerializer(
+            data=request.data, context={"request": request}
+        )
+        serializer.is_valid(raise_exception=True)
+        order_data = serializer.validated_data
+        user = request.user if request.user.is_authenticated else None
+        try:
+            order, created = services.create_order(
+                user=user,
+                guest_email=order_data.get("guest_email", "") if user is None else "",
+                amount=order_data["amount"],
+                currency=order_data["currency"],
+                purpose=order_data["purpose"],
+                order_idem_key=order_data["idempotency_key"],
+            )
+        except services.PaymentError as e:
+            return Response({"detail": e.message}, status=e.status_code)
+        return Response(
+            {
+                "order_id": str(order.id),
+                "reference": str(order.id),
+                "status": order.status,
+            },
+            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+        )
+
+
 class InitiatePaystackPayment(APIView):
     permission_classes = [permissions.AllowAny]
 
     def post(self, request, *args, **kwargs):
-        email = request.data.get("email") or (request.user.email if request.user.is_authenticated else None)
-        amount = request.data.get("amount")
-        idempotency_key = request.data.get("idempotency_key")
-        purpose = request.data.get("purpose")
-        
-        # Validation....
-        if not email or amount is None or not purpose:
-            return Response({"detail": "Email, amount and purpose are required."}, status=status.HTTP_400_BAD_REQUEST)
-        
-        if not idempotency_key:
-            return Response({"detail": "Idempotency Key is required"},status=status.HTTP_400_BAD_REQUEST)
-        
+        serializer = PaymentInitializeSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
         try:
-            amount_decimal = Decimal(str(amount))
-        except InvalidOperation:
-            return Response({"detail": "Invalid amount."}, status=status.HTTP_400_BAD_REQUEST)
-        
-        if amount_decimal <= 0:
-            return Response({"detail": "Amount must be greater than zero."}, status=status.HTTP_400_BAD_REQUEST)
-        
-        try:
-            user = User.objects.get(email=email)
-        except User.DoesNotExist:
-            return Response({"detail": "User not found."}, status=status.HTTP_404_NOT_FOUND)
-    
-        
+            order = Order.objects.get(pk=data["order_id"])
+        except Order.DoesNotExist:
+            return Response({"detail": "Order not found."}, status=status.HTTP_404_NOT_FOUND)
+        if order.user_id is not None and (
+            not request.user.is_authenticated or order.user_id != request.user.id
+        ):
+            return Response(
+                {"detail": "You cannot initialize payment for this order."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         try:
             payment, created = services.initialize_payment(
-                user=user,
-                email=email,
-                amount=amount_decimal,
-                currency=request.data.get("currency", "NGN"),
-                description=request.data.get("description", "Payment"),
-                idempotency_key=idempotency_key,
-                purpose=purpose,    
-                channels=[choice[0] for choice in Payment.PaymentType.choices]
+                order_id=order.id,
+                idempotency_key=data["idempotency_key"],
+                description=data["description"],
+                channels=data.get("channels"),
             )
         except services.PaymentError as e:
             return Response({"detail": e.message}, status=e.status_code)
- 
+
         return Response(
             {
-                "message": "Payment initialized successfully.",
-                "payment_id": payment.id,
-                "reference": payment.idempotency_key,
+                "transaction_id": payment.id,
+                "order_id": str(payment.order_id),
+                "reference": payment.reference,
                 "access_code": payment.paystack_access_code,
+                "status": payment.status,
             },
             status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
         )
+
 
 class VerifyPaystackPayment(APIView):
     permission_classes = [permissions.AllowAny]
     
     def post(self, request, *args, **kwargs):
-        data = request.data
-        idempotencyKey = data.get("idempotency_key")
-        if not idempotencyKey:
+        reference = request.data.get("reference")
+        if not reference:
             return Response({
-                "message": "Missing Idempotency Key"
+                "message": "Missing payment reference"
             }, status=status.HTTP_400_BAD_REQUEST)
-        
+
         try:
-            payment = Payment.objects.get(idempotency_key=idempotencyKey)
+            payment = Payment.objects.get(reference=reference)
         except Payment.DoesNotExist:
             return Response({
-                "message": "Payment with idempotency key does not exist"
+                "message": "Payment reference does not exist"
             }, status=status.HTTP_404_NOT_FOUND)
 
-        if payment.status == Payment.Status.SUCCESS:
+        if payment.status == Payment.Status.SUCCEEDED:
             return Response({
-                "status": "success", 
-                "profile_active": True
+                "status": payment.status,
+                "order_id": str(payment.order_id),
             }, status=status.HTTP_200_OK)
         
         try:
-            payment = services.verify_payment(idempotencyKey)
+            payment = services.verify_payment(reference)
         except services.PaymentError as e:
             return Response({"detail": e.message}, status=e.status_code)
         
         return Response({
-            "status": payment.status
+            "status": payment.status,
+            "order_id": str(payment.order_id),
         }, status=status.HTTP_200_OK)
             
-        
-            
-        
-        
 class PaystackWebhooks(APIView):
     permission_classes = [permissions.AllowAny]
     
     def post(self, request, *args, **kwargs):
-        pass
+        try:
+            services.process_webhook(
+                raw_body=request.body,
+                signature=request.headers.get("x-paystack-signature", ""),
+                payload=request.data,
+            )
+        except services.PaymentError as e:
+            return Response({"detail": e.message}, status=e.status_code)
+        return Response({"status": "ok"}, status=status.HTTP_200_OK)

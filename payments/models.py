@@ -1,7 +1,110 @@
 from __future__ import annotations
 
+import uuid
+
 from django.conf import settings
 from django.db import models
+
+
+MAX_ORDER_ATTEMPTS = 5
+
+class Order(models.Model):
+    class Status(models.TextChoices):
+        PENDING = "PENDING", "Pending"
+        PROCESSING = "PROCESSING", "Processing"
+        SUCCEEDED = "SUCCEEDED", "Succeeded"
+        PARTIALLY_REFUNDED = "PARTIALLY_REFUNDED", "Partially refunded"
+        REFUNDED = "REFUNDED", "Refunded"
+        FAILED = "FAILED", "Failed"
+        CANCELLED = "CANCELLED", "Cancelled"
+        EXPIRED = "EXPIRED", "Expired"
+
+    class Purpose(models.TextChoices):
+        MEMBERSHIP = "MEMBERSHIP", "Membership"
+        DEV_CENTER_BOOKING = "DEV_CENTER_BOOKING", "Dev Center Booking"
+        EVENT_TICKET = "EVENT_TICKET", "Event Ticket"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        related_name="orders",
+        null=True,
+        blank=True,
+    )
+    guest_email = models.EmailField(blank=True)
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    currency = models.CharField(max_length=3, default="NGN")
+    status = models.CharField(
+        max_length=32, choices=Status.choices, default=Status.PENDING, db_index=True
+    )
+    purpose = models.CharField(max_length=32, choices=Purpose.choices)
+    idempotency_key = models.CharField(max_length=250, unique=True)
+    retry_count = models.PositiveSmallIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    paid_at = models.DateTimeField(blank=True, null=True)
+
+    def __str__(self) -> str:
+        return f"{self.id} - {self.amount} {self.currency} ({self.status})"
+
+
+class Payment(models.Model):
+    class Status(models.TextChoices):
+        PENDING = "PENDING", "Pending"
+        PROCESSING = "PROCESSING", "Processing"
+        SUCCEEDED = "SUCCEEDED", "Succeeded"
+        FAILED = "FAILED", "Failed"
+        CANCELLED = "CANCELLED", "Cancelled"
+        REVERSED = "REVERSED", "Reversed"
+        DISPUTED = "DISPUTED", "Disputed"
+
+    order = models.ForeignKey(Order, on_delete=models.CASCADE, related_name="payments")
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    currency = models.CharField(max_length=3, default="NGN")
+    status = models.CharField(
+        max_length=32, choices=Status.choices, default=Status.PENDING, db_index=True
+    )
+    idempotency_key = models.CharField(max_length=250, unique=True)
+    reference = models.CharField(max_length=128, unique=True)
+    paystack_access_code = models.CharField(max_length=128, blank=True)
+    paystack_transaction_id = models.CharField(max_length=128, blank=True, null=True)
+    description = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    paid_at = models.DateTimeField(blank=True, null=True)
+
+    def __str__(self) -> str:
+        return f"{self.reference} - {self.amount} {self.currency} ({self.status})"
+
+
+class ProcessedProviderEvent(models.Model):
+    event_id = models.CharField(max_length=255, unique=True)
+    event_type = models.CharField(max_length=128)
+    payment = models.ForeignKey(
+        Payment,
+        on_delete=models.SET_NULL,
+        related_name="processed_events",
+        null=True,
+        blank=True,
+    )
+    received_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self) -> str:
+        return f"{self.event_type}: {self.event_id}"
+
+
+class TransitionRejection(models.Model):
+    object_type = models.CharField(max_length=32)
+    object_id = models.CharField(max_length=64)
+    current_state = models.CharField(max_length=32)
+    attempted_event = models.CharField(max_length=128)
+    occurred_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["object_type", "object_id"], name="transition_reject_object_idx")
+        ]
 
 
 class PaymentClaim(models.Model):
@@ -22,43 +125,6 @@ class PaymentClaim(models.Model):
         return f"{self.reference_code} - {self.amount} ({self.status})"
 
 
-class Payment(models.Model):
-    class Status(models.TextChoices):
-        PENDING = "PENDING", "Pending"
-        SUCCESS = "SUCCESS", "Success"
-        FAILED = "FAILED", "Failed"
-        CANCELLED = "CANCELLED", "Cancelled"
-        REVERSED = "REVERSED", "Reversed"
-
-    class PaymentType(models.TextChoices):
-        CARD = "card", "Card"
-        BANK_TRANSFER = "bank_transfer", "Bank transfer"
-        USSD = "ussd", "USSD"
-        MOBILE_MONEY = "mobile_money", "Mobile money"
-        QR = "qr", "QR"
-        BANK = "bank", "BANK"
-        OTHER = "OTHER", "Other"
-    
-    class Purpose(models.TextChoices):
-        ACCOUNT_CREATION = "ACCOUNT_CREATION", "Account Creation"
-        DEV_CENTER_BOOKING = "DEV_CENTER_BOOKING", "Dev Center Booking"
-
-    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="payments")
-    amount = models.DecimalField(max_digits=10, decimal_places=2)
-    currency = models.CharField(max_length=3, default="NGN")
-    status = models.CharField(max_length=32, choices=Status.choices, default=Status.PENDING, db_index=True)
-    idempotency_key = models.CharField(max_length=250, unique=True)
-    purpose = models.CharField(max_length=32, choices=Purpose.choices, null=False, default=Purpose.ACCOUNT_CREATION)
-    paystack_access_code = models.CharField(max_length=128, blank=True)
-    description = models.TextField(blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
-    paid_at = models.DateTimeField(blank=True, null=True)
-
-    def __str__(self) -> str:
-        return f"{self.paystack_reference} - {self.amount} {self.currency} ({self.status})"
-
-
 class AdminNotification(models.Model):
     class Type(models.TextChoices):
         PAYMENT_CLAIM_SUBMITTED = "PAYMENT_CLAIM_SUBMITTED", "Payment claim submitted"
@@ -73,4 +139,3 @@ class AdminNotification(models.Model):
 
     def __str__(self) -> str:
         return f"{self.type} - {self.reference_code}"
-

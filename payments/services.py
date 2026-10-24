@@ -3,23 +3,33 @@ import hmac
 import logging
 import uuid
 from decimal import Decimal
-
-from accounts.models import UserProfile
+from urllib.parse import quote
 
 import requests
-from asva_backend.settings import PAYSTACK_SECRET_KEY
-from django.utils.dateparse import parse_datetime
 from django.db import IntegrityError, transaction
-from .utils import translate_paystack_status
+from django.utils.dateparse import parse_datetime
+from django.contrib.auth.models import User
 
-from .models import Payment
+from asva_backend.settings import PAYSTACK_SECRET_KEY
+from .state_machine import (
+    OrderStateMachine,
+    PaymentStateMachine,
+    _record_rejection,
+)
+from .models import (
+    MAX_ORDER_ATTEMPTS,
+    Order,
+    Payment,
+    ProcessedProviderEvent,
+)
+from .utils import translate_paystack_status
 
 logger = logging.getLogger(__name__)
 
 PAYSTACK_BASE_URL = "https://api.paystack.co"
 PAYSTACK_TIMEOUT = 20
 
-# ---------------- Exceptions -------------------
+
 class PaymentError(Exception):
     """Base error for payment problems. Views map status_code to the response."""
 
@@ -36,13 +46,14 @@ class PaystackError(PaymentError):
         super().__init__(message, status_code=502)
 
 
-# --------------- Paystack Client --------------------
 def to_subunit(amount: Decimal) -> int:
     """Convert a major-unit amount (NGN) to kobo."""
     return int((amount * 100).quantize(Decimal("1")))
 
 
 def _paystack_request(method, path, **kwargs):
+    if not PAYSTACK_SECRET_KEY:
+        raise PaystackError("Paystack is not configured.")
     try:
         response = requests.request(
             method,
@@ -59,6 +70,8 @@ def _paystack_request(method, path, **kwargs):
         logger.exception("Paystack request failed: %s %s", method, path)
         raise PaystackError("Could not reach Paystack. Try again.") from exc
 
+    if not isinstance(body, dict):
+        raise PaystackError("Paystack returned an invalid response.")
     if response.status_code != 200 or not body.get("status"):
         raise PaystackError(body.get("message", "Paystack request failed."))
 
@@ -78,123 +91,371 @@ def paystack_initialize(*, email, amount, currency, reference, channels=None):
 
 
 def paystack_verify(reference: str):
-    return _paystack_request("GET", f"/transaction/verify/{reference}")
+    return _paystack_request("GET", f"/transaction/verify/{quote(reference, safe='')}")
 
 
-# ---------------- Verify Webhook Signature --------------------
 def verify_signature(raw_body: bytes, signature: str) -> bool:
-    expected = hmac.new(
-        PAYSTACK_SECRET_KEY, raw_body, hashlib.sha512
-    ).hexdigest()
+    if not PAYSTACK_SECRET_KEY:
+        return False
+    secret = (PAYSTACK_SECRET_KEY or "").encode("utf-8")
+    expected = hmac.new(secret, raw_body, hashlib.sha512).hexdigest()
     return hmac.compare_digest(expected, signature or "")
 
 
-# ------------- Payment Creation -----------------
-def _get_or_create_payment(*, user, amount, currency, description, idempotency_key, purpose):
+def create_order(
+    *,
+    user: User | None=None,
+    guest_email: str|None=None,
+    amount: Decimal,
+    currency: str="NGN",
+    purpose: Order.Purpose,
+    order_idem_key: str,
+) -> tuple[Order, bool]:
+    guest_email = (guest_email or "").strip().lower()
+    currency = (currency or "NGN").upper()
     try:
-        with transaction.atomic():  # savepoint, so an IntegrityError doesn't poison an outer transaction
-            payment = Payment.objects.create(
+        with transaction.atomic():
+            order = Order.objects.create(
                 user=user,
+                guest_email=guest_email,
                 amount=amount,
                 currency=currency,
-                status=Payment.Status.PENDING,
-                description=description,
-                idempotency_key=idempotency_key,
-                purpose=purpose
+                purpose=purpose,
+                idempotency_key=order_idem_key,
             )
-        return payment, True
+        return order, True
     except IntegrityError:
-        payment = Payment.objects.get(idempotency_key=idempotency_key)
-        if payment.user_id != user.id:
+        try:
+            # check if the order already exists in the database
+            order = Order.objects.get(idempotency_key=order_idem_key)
+        except Order.DoesNotExist:
+            raise PaymentError("Integrity Error when creating order", status_code=409)
+        if (
+            order.user_id != getattr(user, "id", None)
+            or order.guest_email != guest_email
+            or order.amount != amount
+            or order.currency != currency
+            or order.purpose != purpose
+        ):
+            raise PaymentError("Idempotency key already in use.", status_code=409)
+        return order, False
+
+
+def _create_payment(*, order_id: str, payment_idem_key: str, description: str):
+    try:
+        with transaction.atomic():
+            order = Order.objects.select_for_update().get(pk=order_id)
+            existing = Payment.objects.filter(
+                idempotency_key=payment_idem_key
+            ).first()
+            if existing:
+                if existing.order_id != order.pk:
+                    raise PaymentError(
+                        "Idempotency key already in use.", status_code=409
+                    )
+                return existing, False
+
+            if order.status != Order.Status.PENDING:
+                raise PaymentError(
+                    "This order is not available for another payment attempt.",
+                    status_code=409,
+                )
+            if order.retry_count >= MAX_ORDER_ATTEMPTS:
+                raise PaymentError(
+                    "The maximum number of payment attempts has been reached.",
+                    status_code=409,
+                )
+            if order.payments.filter(
+                status__in=[
+                    Payment.Status.PENDING,
+                    Payment.Status.PROCESSING,
+                ]
+            ).exists():
+                raise PaymentError(
+                    "A payment attempt is already in progress.", status_code=409
+                )
+
+            payment = Payment.objects.create(
+                order=order,
+                amount=order.amount,
+                currency=order.currency,
+                status=Payment.Status.PENDING,
+                idempotency_key=payment_idem_key,
+                reference=uuid.uuid4().hex,
+                description=description,
+            )
+            order.retry_count += 1
+            order.save(update_fields=["retry_count", "updated_at"])
+        return payment, True
+    except Order.DoesNotExist as exc:
+        raise PaymentError("Order not found.", status_code=404) from exc
+    except IntegrityError as exc:
+        try:
+            payment = Payment.objects.get(idempotency_key=payment_idem_key)
+        except Payment.DoesNotExist:
+            raise PaymentError(
+                "A payment attempt is already in progress.", status_code=409
+            ) from exc
+        if payment.order_id != order_id:
             raise PaymentError("Idempotency key already in use.", status_code=409)
         return payment, False
 
 
-def initialize_payment(
-    *, user, email, amount, currency, description, idempotency_key, purpose, channels=None
-):
-    """
-    Create (or fetch) the Payment for this idempotency key and make sure it has a
-    Paystack access code. Returns (payment, created).
-    Safe to call repeatedly with the same idempotency key.
-    """
-    payment, created = _get_or_create_payment(
-        user=user,
-        amount=amount,
-        currency=currency,
-        description=description,
-        idempotency_key=idempotency_key,
-        purpose=purpose
-    )
+def _mark_payment_processing(payment):
+    with transaction.atomic():
+        order = Order.objects.select_for_update().get(pk=payment.order_id)
+        payment = Payment.objects.select_for_update().get(pk=payment.pk)
+        if payment.status == Payment.Status.PENDING:
+            if order.status == Order.Status.PENDING:
+                OrderStateMachine.transition_order(
+                    order, Order.Status.PROCESSING, "paystack_initialize"
+                )
+            if order.status != Order.Status.PROCESSING:
+                raise PaymentError(
+                    "This order is not available for payment.", status_code=409
+                )
+            PaymentStateMachine.transition_payment(
+                payment, Payment.Status.PROCESSING, "paystack_initialize"
+            )
+        elif payment.status != Payment.Status.PROCESSING:
+            raise PaymentError(
+                "This payment is no longer eligible for initialization.",
+                status_code=409,
+            )
+        return payment
 
-    # Already initialized on a previous call: return it as is.
+
+def initialize_payment(*, order_id, idempotency_key, description="", channels=None):
+    try:
+        order = Order.objects.select_related("user").get(pk=order_id)
+    except (Order.DoesNotExist, ValueError) as exc:
+        raise PaymentError("Order not found.", status_code=404) from exc
+    email = order.user.email if order.user_id else order.guest_email
+    if not email:
+        raise PaymentError("An email address is required to initialize this payment.")
+
+    payment, created = _create_payment(
+        order_id=order_id,
+        payment_idem_key=idempotency_key,
+        description=description,
+    )
     if payment.paystack_access_code:
         return payment, created
+    if payment.status not in {
+        Payment.Status.PENDING,
+        Payment.Status.PROCESSING,
+    }:
+        raise PaymentError(
+            "This payment is no longer eligible for initialization.",
+            status_code=409,
+        )
 
-    # A fresh reference per attempt avoids "duplicate reference" errors when an
-    # earlier attempt timed out after Paystack had already created the transaction.
+    payment = _mark_payment_processing(payment)
     data = paystack_initialize(
         email=email,
         amount=payment.amount,
         currency=payment.currency,
-        reference=idempotency_key,
+        reference=payment.reference,
         channels=channels,
     )
-
     if not data.get("access_code"):
         raise PaystackError("Paystack response did not include an access code.")
 
     payment.paystack_access_code = data["access_code"]
-    payment.save(update_fields=["paystack_access_code"])
+    payment.save(update_fields=["paystack_access_code", "updated_at"])
     return payment, created
 
-# ----- Verify Payment --------
-def verify_payment(idempotencyKey, paystack_data=None):
-    """
-    Idempotently settle a payment. `paystack_data` is the transaction object from
-    a signed webhook; if omitted, it is fetched from Paystack's verify endpoint.
-    """
-    if paystack_data is None:
-        paystack_data = paystack_verify(idempotencyKey)
 
+def _recalculate_order(order):
+    order.refresh_from_db()
+    payments = list(order.payments.values_list("status", "amount"))
+    collected = sum(
+        (
+            amount
+            for state, amount in payments
+            if state
+            in {
+                Payment.Status.SUCCEEDED,
+                Payment.Status.DISPUTED,
+                Payment.Status.REVERSED,
+            }
+        ),
+        Decimal("0.00"),
+    )
+    reversed_amount = sum(
+        (
+            amount
+            for state, amount in payments
+            if state == Payment.Status.REVERSED
+        ),
+        Decimal("0.00"),
+    )
+    if reversed_amount >= order.amount:
+        target = Order.Status.REFUNDED
+    elif collected >= order.amount:
+        target = Order.Status.SUCCEEDED
+    elif any(
+        state in (Payment.Status.PENDING, Payment.Status.PROCESSING)
+        for state, _amount in payments
+    ):
+        target = Order.Status.PROCESSING
+    elif order.retry_count >= MAX_ORDER_ATTEMPTS:
+        target = Order.Status.FAILED
+    else:
+        target = Order.Status.PENDING
+
+    paid_at = None
+    if target == Order.Status.SUCCEEDED:
+        paid_at = (
+            order.payments.filter(status=Payment.Status.SUCCEEDED)
+            .order_by("paid_at")
+            .values_list("paid_at", flat=True)
+            .first()
+        )
+    OrderStateMachine.transition_order(
+        order,
+        target,
+        f"transactions_derived:{target.lower()}",
+        paid_at=paid_at,
+    )
+    return order
+
+
+def apply_provider_result(
+    *, reference, provider_data, event_type="verification", event_id=None
+):
     with transaction.atomic():
         try:
-            payment = Payment.objects.select_for_update().get(idempotency_key=idempotencyKey)
-        except Payment.DoesNotExist:
-            raise PaymentError("Unknown payment reference.", status_code=404)
+            payment = (
+                Payment.objects.select_for_update()
+                .select_related("order", "order__user")
+                .get(reference=reference)
+            )
+        except Payment.DoesNotExist as exc:
+            raise PaymentError(
+                "Unknown payment reference.", status_code=404
+            ) from exc
 
-        # Already settled: a racing webhook/verify call does nothing.
-        if payment.status == Payment.Status.SUCCESS:
+        if event_id:
+            try:
+                with transaction.atomic():
+                    ProcessedProviderEvent.objects.create(
+                        event_id=event_id,
+                        event_type=event_type,
+                        payment=payment,
+                    )
+            except IntegrityError:
+                return payment
+
+        remote_reference = provider_data.get("reference")
+        if remote_reference and remote_reference != payment.reference:
+            _record_rejection(
+                "payment",
+                payment.pk,
+                payment.status,
+                f"{event_type}:reference_mismatch",
+            )
             return payment
 
-        remote_status = paystack_data.get("status")
-
-        actual_status = translate_paystack_status(remote_status)
-        if(actual_status != Payment.Status.SUCCESS):
-            payment.status = actual_status
-            payment.save()
+        target = translate_paystack_status(provider_data.get("status"))
+        if target is None:
+            _record_rejection(
+                "payment",
+                payment.pk,
+                payment.status,
+                f"{event_type}:unknown_status",
+            )
             return payment
 
-        if (
-            paystack_data.get("amount") != to_subunit(payment.amount)
-            or (paystack_data.get("currency") or "").upper() != payment.currency.upper()
+        if target == Payment.Status.SUCCEEDED and (
+            provider_data.get("amount") != to_subunit(payment.amount)
+            or (provider_data.get("currency") or "").upper() != payment.currency.upper()
         ):
             logger.error(
                 "Payment mismatch for %s: expected %s %s, got %s %s",
-                idempotencyKey,
+                payment.reference,
                 to_subunit(payment.amount),
                 payment.currency,
-                paystack_data.get("amount"),
-                paystack_data.get("currency"),
+                provider_data.get("amount"),
+                provider_data.get("currency"),
             )
             raise PaymentError("Payment amount or currency mismatch.", status_code=409)
 
-        payment.status = Payment.Status.SUCCESS
-        if paystack_data.get("paid_at"):
-            payment.paid_at = parse_datetime(paystack_data.get("paid_at"))
-        payment.save()
-        
-        if(payment.status == Payment.Status.SUCCESS and payment.purpose == Payment.Purpose.ACCOUNT_CREATION):
-            UserProfile.objects.filter(user=payment.user).update(is_active=True)
+        provider_transaction_id = provider_data.get("id")
+        if provider_transaction_id is not None:
+            payment.paystack_transaction_id = str(provider_transaction_id)
+            payment.save(update_fields=["paystack_transaction_id", "updated_at"])
+        if target == Payment.Status.SUCCEEDED and isinstance(
+            provider_data.get("paid_at"), str
+        ):
+            paid_at = parse_datetime(provider_data["paid_at"])
+            if paid_at:
+                payment.paid_at = paid_at
+                payment.save(update_fields=["paid_at", "updated_at"])
 
-    return payment
+        changed = PaymentStateMachine.transition_payment(
+            payment, target, event_type
+        )
+        if changed and target in {
+            Payment.Status.SUCCEEDED,
+            Payment.Status.FAILED,
+            Payment.Status.CANCELLED,
+            Payment.Status.REVERSED,
+            Payment.Status.DISPUTED,
+        }:
+            order = Order.objects.select_for_update().get(pk=payment.order_id)
+            _recalculate_order(order)
+        return payment
+
+
+def verify_payment(reference):
+    provider_data = paystack_verify(reference)
+    return apply_provider_result(
+        reference=reference,
+        provider_data=provider_data,
+        event_type="verify",
+    )
+
+
+def process_webhook(*, raw_body, signature, payload):
+    if not verify_signature(raw_body, signature):
+        raise PaymentError("Invalid webhook signature.", status_code=401)
+    if not isinstance(payload, dict):
+        raise PaymentError("Invalid Paystack webhook payload.")
+
+    event_type = payload.get("event")
+    provider_data = payload.get("data") or {}
+    if event_type not in {
+        "charge.success",
+        "charge.failed",
+        "charge.dispute.create",
+        "charge.dispute.resolve",
+    }:
+        return None
+    if not isinstance(provider_data, dict):
+        raise PaymentError("Invalid Paystack webhook payload.")
+    reference = provider_data.get("reference")
+    if not event_type or not reference:
+        raise PaymentError("Invalid Paystack webhook payload.")
+
+    if event_type == "charge.dispute.create":
+        provider_data = {**provider_data, "status": "disputed"}
+    elif event_type == "charge.dispute.resolve":
+        provider_data = {
+            **provider_data,
+            "status": (
+                "reversed"
+                if provider_data.get("resolution") == "merchant-accepted"
+                else "success"
+            ),
+        }
+    provider_event_identity = provider_data.get("id") or reference
+    event_id = f"paystack:{event_type}:{provider_event_identity}"
+    if len(event_id) > 255:
+        event_id = hashlib.sha256(event_id.encode("utf-8")).hexdigest()
+    return apply_provider_result(
+        reference=reference,
+        provider_data=provider_data,
+        event_type=event_type,
+        event_id=event_id,
+    )

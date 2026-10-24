@@ -1,11 +1,43 @@
 from __future__ import annotations
 
-from django.contrib.auth import get_user_model
+from decimal import Decimal
+
 from rest_framework import serializers
 
-from .models import AdminNotification, PaymentClaim
+from .models import AdminNotification, Order, PaymentClaim
 
-User = get_user_model()
+
+class OrderCreateSerializer(serializers.Serializer):
+    amount = serializers.DecimalField(
+        max_digits=12, decimal_places=2, min_value=Decimal("0.01")
+    )
+    currency = serializers.CharField(max_length=3, default="NGN")
+    purpose = serializers.ChoiceField(choices=Order.Purpose.choices)
+    idempotency_key = serializers.CharField(max_length=250)
+    guest_email = serializers.EmailField(required=False, allow_blank=True)
+
+    def validate_currency(self, value):
+        value = value.upper()
+        if len(value) != 3 or not value.isalpha():
+            raise serializers.ValidationError("Currency must be a three-letter code.")
+        return value
+
+    def validate(self, attrs):
+        request = self.context["request"]
+        if not request.user.is_authenticated and not attrs.get("guest_email"):
+            raise serializers.ValidationError(
+                {"guest_email": "Email is required for guest checkout."}
+            )
+        return attrs
+
+
+class PaymentInitializeSerializer(serializers.Serializer):
+    order_id = serializers.UUIDField()
+    idempotency_key = serializers.CharField(max_length=250)
+    description = serializers.CharField(required=False, allow_blank=True, default="")
+    channels = serializers.ListField(
+        child=serializers.CharField(max_length=32), required=False
+    )
 
 
 class PaymentClaimCreateSerializer(serializers.ModelSerializer):

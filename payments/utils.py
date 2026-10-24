@@ -1,28 +1,16 @@
 from .models import Payment
 
-def translate_payment_channel(channel: str) -> str:
-    payment_type_by_channel = {
-                "card": "card",
-                "bank": "bank_transfer",
-                "apple_pay": "card",
-                "ussd": "ussd",
-                "qr": "other",
-                "mobile_money": "mobile_money",
-                "bank_transfer": "bank_transfer",
-                "eft": "bank_transfer",
-                "capitec_pay": "mobile_money",
-                "payattitude": "mobile_money",
-        }
-
-    return payment_type_by_channel.get(channel)
-
-def translate_paystack_status(status: str)-> Payment.Status:
-    match(status):
-        case 'abandoned' | 'pending'| 'ongoing' | 'processing' | 'queued':
-            return Payment.Status.PENDING
-        case 'failed':
+def translate_paystack_status(status: str | None) -> Payment.Status | None:
+    match status:
+        case "pending" | "ongoing" | "processing" | "queued":
+            return Payment.Status.PROCESSING
+        case "failed" | "abandoned":
             return Payment.Status.FAILED
-        case 'reversed':
+        case "reversed":
             return Payment.Status.REVERSED
-        case 'success':
-            return Payment.Status.SUCCESS
+        case "disputed":
+            return Payment.Status.DISPUTED
+        case "success":
+            return Payment.Status.SUCCEEDED
+        case _:
+            return None
