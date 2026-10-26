@@ -141,19 +141,20 @@ def create_order(
         return order, False
 
 
-def _create_payment(*, order_id: str, payment_idem_key: str, description: str):
+def _create_payment(*, order_id: str, payment_idem_key: str, description: str)->tuple[Payment, bool]:
     try:
         with transaction.atomic():
             order = Order.objects.select_for_update().get(pk=order_id)
-            existing = Payment.objects.filter(
+            existing_payment = Payment.objects.filter(
                 idempotency_key=payment_idem_key
             ).first()
-            if existing:
-                if existing.order_id != order.pk:
+            if existing_payment:
+                # returns an existing payment, throws an error if th payment returned belongs to another order
+                if existing_payment.order_id != order.pk:
                     raise PaymentError(
-                        "Idempotency key already in use.", status_code=409
+                        "Idempotency key already in use for another Order.", status_code=409
                     )
-                return existing, False
+                return existing_payment, False
 
             if order.status != Order.Status.PENDING:
                 raise PaymentError(
@@ -194,14 +195,14 @@ def _create_payment(*, order_id: str, payment_idem_key: str, description: str):
             payment = Payment.objects.get(idempotency_key=payment_idem_key)
         except Payment.DoesNotExist:
             raise PaymentError(
-                "A payment attempt is already in progress.", status_code=409
+                "Integrity Error when creating payment", status_code=409
             ) from exc
         if payment.order_id != order_id:
             raise PaymentError("Idempotency key already in use.", status_code=409)
         return payment, False
 
 
-def _mark_payment_processing(payment):
+def _mark_payment_processing(payment: Payment):
     with transaction.atomic():
         order = Order.objects.select_for_update().get(pk=payment.order_id)
         payment = Payment.objects.select_for_update().get(pk=payment.pk)
@@ -212,7 +213,7 @@ def _mark_payment_processing(payment):
                 )
             if order.status != Order.Status.PROCESSING:
                 raise PaymentError(
-                    "This order is not available for payment.", status_code=409
+                    "This order is not available for payment. Cannot mark it for processing", status_code=409
                 )
             PaymentStateMachine.transition_payment(
                 payment, Payment.Status.PROCESSING, "paystack_initialize"
@@ -266,7 +267,7 @@ def initialize_payment(*, order_id, idempotency_key, description="", channels=No
     return payment, created
 
 
-def _recalculate_order(order):
+def _recalculate_order(order: Order):
     order.refresh_from_db()
     payments = list(order.payments.values_list("status", "amount"))
     collected = sum(

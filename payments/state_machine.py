@@ -66,7 +66,7 @@ def _record_rejection(object_type, object_id, current_state, attempted_event):
 
 class OrderStateMachine:
     @staticmethod
-    def transition_order(order: Order, target: Order.Status, event, paid_at=None):
+    def transition_order(order: Order, target: Order.Status, event:str, paid_at=None):
         current = order.status
         if current == target:
             return False
@@ -84,10 +84,10 @@ class OrderStateMachine:
             order.refresh_from_db()
             return True
 
-        order.refresh_from_db()
-        if order.status != target:
-            _record_rejection("order", order.pk, order.status, event)
-        return False
+        # order.refresh_from_db()
+        # if order.status != target:
+        #     _record_rejection("order", order.pk, order.status, event)
+        # return False
 
 
 class PaymentStateMachine:
