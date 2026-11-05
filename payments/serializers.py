@@ -90,3 +90,8 @@ class AdminNotificationSerializer(serializers.ModelSerializer):
     class Meta:
         model = AdminNotification
         fields = ["id", "type", "reference_code", "claim", "is_read", "created_at"]
+        
+class OrderDetailSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Order
+        fields = ["id", "status", "amount", "currency", "purpose", "retry_count", "paid_at"]

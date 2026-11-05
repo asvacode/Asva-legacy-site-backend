@@ -75,7 +75,7 @@ def _paystack_request(method, path, **kwargs):
     if response.status_code != 200 or not body.get("status"):
         raise PaystackError(body.get("message", "Paystack request failed."))
 
-    return body.get("data") or {}
+    return (body.get("data") or {}), response.status_code
 
 
 def paystack_initialize(*, email, amount, currency, reference, channels=None):
@@ -100,7 +100,6 @@ def verify_signature(raw_body: bytes, signature: str) -> bool:
     secret = (PAYSTACK_SECRET_KEY or "").encode("utf-8")
     expected = hmac.new(secret, raw_body, hashlib.sha512).hexdigest()
     return hmac.compare_digest(expected, signature or "")
-
 
 def create_order(
     *,
@@ -127,7 +126,7 @@ def create_order(
     except IntegrityError:
         try:
             # check if the order already exists in the database
-            order = Order.objects.get(idempotency_key=order_idem_key)
+          order = Order.objects.get(idempotency_key=order_idem_key)
         except Order.DoesNotExist:
             raise PaymentError("Integrity Error when creating order", status_code=409)
         if (
@@ -158,12 +157,12 @@ def _create_payment(*, order_id: str, payment_idem_key: str, description: str)->
 
             if order.status != Order.Status.PENDING:
                 raise PaymentError(
-                    "This order is not available for another payment attempt.",
+                    "INELIGIBLE",
                     status_code=409,
                 )
             if order.retry_count >= MAX_ORDER_ATTEMPTS:
                 raise PaymentError(
-                    "The maximum number of payment attempts has been reached.",
+                    "EXHAUSTED",
                     status_code=409,
                 )
             if order.payments.filter(
@@ -173,7 +172,7 @@ def _create_payment(*, order_id: str, payment_idem_key: str, description: str)->
                 ]
             ).exists():
                 raise PaymentError(
-                    "A payment attempt is already in progress.", status_code=409
+                    "INFLIGHT", status_code=409
                 )
 
             payment = Payment.objects.create(
@@ -252,7 +251,7 @@ def initialize_payment(*, order_id, idempotency_key, description="", channels=No
         )
 
     payment = _mark_payment_processing(payment)
-    data = paystack_initialize(
+    data, status = paystack_initialize(
         email=email,
         amount=payment.amount,
         currency=payment.currency,
@@ -329,7 +328,7 @@ def apply_provider_result(
         try:
             payment = (
                 Payment.objects.select_for_update()
-                .select_related("order", "order__user")
+                .select_related("order")
                 .get(reference=reference)
             )
         except Payment.DoesNotExist as exc:

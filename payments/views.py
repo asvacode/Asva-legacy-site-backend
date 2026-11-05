@@ -11,6 +11,7 @@ from .serializers import (
     PaymentClaimCreateSerializer,
     PaymentClaimListSerializer,
     PaymentInitializeSerializer,
+    OrderDetailSerializer
 )
 
 
@@ -130,6 +131,10 @@ class CreateOrderView(APIView):
             },
             status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
         )
+
+class RetrieveOrderView(generics.RetrieveAPIView):
+    queryset=Order.objects.all()
+    serializer_class = OrderDetailSerializer
 
 
 class InitiatePaystackPayment(APIView):

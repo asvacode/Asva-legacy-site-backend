@@ -107,4 +107,7 @@ htmlcov/
 # Ignore compiled wheel metadata directories
 pip-wheel-metadata/
 
+# bash scripts
+restart.sh
+
 # End of .gitignore
