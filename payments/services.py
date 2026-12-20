@@ -33,10 +33,11 @@ PAYSTACK_TIMEOUT = 20
 class PaymentError(Exception):
     """Base error for payment problems. Views map status_code to the response."""
 
-    def __init__(self, message, status_code=400):
+    def __init__(self, /, message, *, status_code=400, code: str|None=None):
         super().__init__(message)
         self.message = message
         self.status_code = status_code
+        self.code=code
 
 
 class PaystackError(PaymentError):
@@ -123,6 +124,7 @@ def create_order(
                 idempotency_key=order_idem_key,
             )
         return order, True
+    # some constraint has failed
     except IntegrityError:
         try:
             # check if the order already exists in the database
@@ -136,7 +138,7 @@ def create_order(
             or order.currency != currency
             or order.purpose != purpose
         ):
-            raise PaymentError("Idempotency key already in use.", status_code=409)
+            raise PaymentError("Idempotency key already in use.", status_code=409, code="KEY_CONFLICT")
         return order, False
 
 
@@ -151,19 +153,21 @@ def _create_payment(*, order_id: str, payment_idem_key: str, description: str)->
                 # returns an existing payment, throws an error if th payment returned belongs to another order
                 if existing_payment.order_id != order.pk:
                     raise PaymentError(
-                        "Idempotency key already in use for another Order.", status_code=409
+                        "Idempotency key already in use for another Order.", status_code=409, code="KEY_CONFLICT"
                     )
                 return existing_payment, False
 
             if order.status != Order.Status.PENDING:
                 raise PaymentError(
-                    "INELIGIBLE",
+                    "This Order is ineligible for payments",
                     status_code=409,
+                    code="INELIGIBLE"
                 )
             if order.retry_count >= MAX_ORDER_ATTEMPTS:
                 raise PaymentError(
-                    "EXHAUSTED",
+                    "The max retry attempts for this order has been reached",
                     status_code=409,
+                    code="EXHAUSTED"
                 )
             if order.payments.filter(
                 status__in=[
@@ -172,7 +176,7 @@ def _create_payment(*, order_id: str, payment_idem_key: str, description: str)->
                 ]
             ).exists():
                 raise PaymentError(
-                    "INFLIGHT", status_code=409
+                    "The payment is currently being processed", status_code=409, code="INFLIGHT"
                 )
 
             payment = Payment.objects.create(
@@ -409,7 +413,8 @@ def apply_provider_result(
 
 
 def verify_payment(reference):
-    provider_data = paystack_verify(reference)
+    provider_data, status_code = paystack_verify(reference)
+    print("provider data is: ", provider_data)
     return apply_provider_result(
         reference=reference,
         provider_data=provider_data,

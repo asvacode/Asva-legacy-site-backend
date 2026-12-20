@@ -122,7 +122,7 @@ class CreateOrderView(APIView):
                 order_idem_key=order_data["idempotency_key"],
             )
         except services.PaymentError as e:
-            return Response({"detail": e.message}, status=e.status_code)
+            return Response({"detail": e.message, **({"code": e.code} if e.code else {})}, status=e.status_code)
         return Response(
             {
                 "order_id": str(order.id),
