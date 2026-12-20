@@ -263,6 +263,7 @@ def initialize_payment(*, order_id, idempotency_key, description="", channels=No
         currency=payment.currency,
         reference=payment.reference,
         channels=channels,
+        purpose=order.purpose
     )
     if not data.get("access_code"):
         raise PaystackError("Paystack response did not include an access code.")
