@@ -11,7 +11,7 @@ from django.utils.dateparse import parse_datetime
 from django.contrib.auth.models import User
 from accounts.services import activate_user_profile
 
-from asva_backend.settings import PAYSTACK_SECRET_KEY
+from asva_backend.settings import PAYSTACK_SECRET_KEY, PAYSTACK_DEV_CENTER_SUBACCOUNT, PAYSTACK_ACCOUNT_CREATION_SUBACCOUNT
 from .state_machine import (
     OrderStateMachine,
     PaymentStateMachine,
@@ -80,12 +80,13 @@ def _paystack_request(method, path, **kwargs):
     return (body.get("data") or {}), response.status_code
 
 
-def paystack_initialize(*, email, amount, currency, reference, channels=None):
+def paystack_initialize(*, email, amount, currency, reference, channels=None, purpose: Order.Purpose):
     payload = {
         "email": email,
         "amount": to_subunit(amount),
         "currency": currency,
         "reference": reference,
+        "subaccount": PAYSTACK_ACCOUNT_CREATION_SUBACCOUNT if purpose is Order.Purpose.MEMBERSHIP else PAYSTACK_DEV_CENTER_SUBACCOUNT
     }
     if channels:
         payload["channels"] = channels
