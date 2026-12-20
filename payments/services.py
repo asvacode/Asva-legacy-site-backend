@@ -86,7 +86,7 @@ def paystack_initialize(*, email, amount, currency, reference, channels=None, pu
         "amount": to_subunit(amount),
         "currency": currency,
         "reference": reference,
-        "subaccount": PAYSTACK_ACCOUNT_CREATION_SUBACCOUNT if purpose is Order.Purpose.MEMBERSHIP else PAYSTACK_DEV_CENTER_SUBACCOUNT
+        "subaccount": PAYSTACK_ACCOUNT_CREATION_SUBACCOUNT if purpose == Order.Purpose.MEMBERSHIP else PAYSTACK_DEV_CENTER_SUBACCOUNT
     }
     if channels:
         payload["channels"] = channels
