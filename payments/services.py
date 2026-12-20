@@ -9,6 +9,7 @@ import requests
 from django.db import IntegrityError, transaction
 from django.utils.dateparse import parse_datetime
 from django.contrib.auth.models import User
+from accounts.services import activate_user_profile
 
 from asva_backend.settings import PAYSTACK_SECRET_KEY
 from .state_machine import (
@@ -415,11 +416,13 @@ def apply_provider_result(
 def verify_payment(reference):
     provider_data, status_code = paystack_verify(reference)
     print("provider data is: ", provider_data)
-    return apply_provider_result(
+    result=  apply_provider_result(
         reference=reference,
         provider_data=provider_data,
         event_type="verify",
     )
+    activate_user_profile(result.order) # activates user profile if order was a membership order
+    return result
 
 
 def process_webhook(*, raw_body, signature, payload):
@@ -458,9 +461,11 @@ def process_webhook(*, raw_body, signature, payload):
     event_id = f"paystack:{event_type}:{provider_event_identity}"
     if len(event_id) > 255:
         event_id = hashlib.sha256(event_id.encode("utf-8")).hexdigest()
-    return apply_provider_result(
+    result =  apply_provider_result(
         reference=reference,
         provider_data=provider_data,
         event_type=event_type,
         event_id=event_id,
     )
+    activate_user_profile(result.order)
+    return result
