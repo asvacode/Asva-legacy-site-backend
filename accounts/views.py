@@ -3,6 +3,7 @@ from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from uuid import uuid4
+from django.db import IntegrityError
 
 from rest_framework import permissions, status
 from rest_framework.response import Response
@@ -20,6 +21,7 @@ from .serializers import (
 from .utils import generate_reference_code, normalize_nigerian_phone_number
 
 from payments.models import Payment
+import logging
 
 User = get_user_model()
 ACTIVATION_RESPONSE = {
@@ -28,7 +30,7 @@ ACTIVATION_RESPONSE = {
         "and can be used to log in."
     )
 }
-
+logger = logging.getLogger(__name__)
 
 class AuthApiRootView(APIView):
     permission_classes = [permissions.AllowAny]
@@ -69,69 +71,76 @@ class RegisterView(APIView):
             status=status.HTTP_201_CREATED,
         )
 
-
 class ExistingMemberActivationView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def post(self, request, *args, **kwargs):
         serializer = ExistingMemberActivationSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+
         normalized_phone = serializer.validated_data["phone_number"]
         email = serializer.validated_data["email"]
         password = serializer.validated_data["password"]
+        name = serializer.validated_data['name']
+        username = serializer.validated_data["username"]
 
-        with transaction.atomic():
-            member = (
-                ExistingMember.objects.select_for_update()
-                .select_related("user")
-                .filter(phone_number=normalized_phone)
-                .first()
-            )
-            if member is not None:
-                user = member.user
-                if user is None:
-                    matching_profiles = list(
+        try:
+            with transaction.atomic():
+                member = (
+                    ExistingMember.objects.select_for_update()
+                    .select_related("user")
+                    .filter(phone_number=normalized_phone)
+                    .first()
+                )
+                if member is None:
+                    return Response(
+                        {"detail": "You are not an existing member."},
+                        status=status.HTTP_404_NOT_FOUND,
+                    )
+
+                if member.user is not None:
+                    user = member.user
+                    profile = (
                         UserProfile.objects.select_for_update()
-                        .select_related("user")
-                        .filter(phone_number=normalized_phone)[:2]
+                        .filter(user=user)
+                        .first()
                     )
-                    if len(matching_profiles) > 1:
-                        return Response(ACTIVATION_RESPONSE, status=status.HTTP_200_OK)
-                    profile = matching_profiles[0] if matching_profiles else None
-                    user = profile.user if profile is not None else User(
-                        username=f"member-{uuid4().hex}"
-                    )
-                else:
-                    profile = UserProfile.objects.filter(user=user).first()
                     if profile is None:
-                        return Response(ACTIVATION_RESPONSE, status=status.HTTP_200_OK)
-
-                if profile is not None:
-                    try:
-                        profile_phone = normalize_nigerian_phone_number(
-                            profile.phone_number
+                        logger.warning(
+                            "Missing UserProfile for existing member user_id=%s",
+                            user.pk,
                         )
-                    except ValueError:
-                        profile_phone = ""
-                    if profile_phone != normalized_phone:
-                        return Response(ACTIVATION_RESPONSE, status=status.HTTP_200_OK)
+                else:
+                    profile = (
+                        UserProfile.objects.select_for_update()
+                        .filter(phone_number=normalized_phone)
+                        .first()
+                    )
+                    user = (
+                        profile.user
+                        if profile is not None
+                        else User(username=username)
+                    )
 
-                    if profile.is_active:
-                        return Response(ACTIVATION_RESPONSE, status=status.HTTP_200_OK)
-
-                    if (
-                        user.pk is not None
-                        and Payment.objects.filter(
-                            user=user,
-                            purpose=Payment.Purpose.ACCOUNT_CREATION,
-                        )
-                        .exclude(status=Payment.Status.SUCCESS)
-                        .exists()
-                    ):
-                        return Response(ACTIVATION_RESPONSE, status=status.HTTP_200_OK)
-
-                if User.objects.filter(email__iexact=email).exclude(pk=user.pk).exists():
+                if profile is not None and (profile.is_active or user.is_active):
                     return Response(ACTIVATION_RESPONSE, status=status.HTTP_200_OK)
+
+                email_taken = User.objects.filter(email__iexact=email)
+                username_taken = User.objects.filter(username__iexact=username)
+                if user.pk is not None:
+                    email_taken = email_taken.exclude(pk=user.pk)
+                    username_taken = username_taken.exclude(pk=user.pk)
+
+                if email_taken.exists():
+                    return Response(
+                        {"email": ["A user with this email already exists."]},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                if username_taken.exists():
+                    return Response(
+                        {"username": ["A user with this username already exists."]},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
 
                 try:
                     validate_password(password, user=user)
@@ -142,6 +151,8 @@ class ExistingMemberActivationView(APIView):
                     )
 
                 user.email = email
+                user.first_name = name
+                user.username = username
                 user.set_password(password)
                 user.is_active = True
                 user.save()
@@ -153,15 +164,21 @@ class ExistingMemberActivationView(APIView):
                         phone_number=normalized_phone,
                         is_active=True,
                     )
-                else:
+                elif not profile.is_active:
                     profile.is_active = True
                     profile.save(update_fields=["is_active"])
 
-                member.user = user
-                member.save(update_fields=["user"])
+                if member.user_id != user.pk:
+                    member.user = user
+                    member.save(update_fields=["user"])
+
+        except IntegrityError:
+            return Response(
+                {"detail": "A user with this email or username already exists."},
+                status=status.HTTP_409_CONFLICT,
+            )
 
         return Response(ACTIVATION_RESPONSE, status=status.HTTP_200_OK)
-
 
 class ProfileView(APIView):
     permission_classes = [permissions.IsAuthenticated]

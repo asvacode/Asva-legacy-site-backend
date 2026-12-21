@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from django.contrib.auth import get_user_model
+from django.db import IntegrityError, transaction
 from rest_framework.exceptions import AuthenticationFailed
 from rest_framework import serializers
+from asva_backend import settings
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 from phonenumber_field.serializerfields import PhoneNumberField
 
@@ -14,23 +16,57 @@ User = get_user_model()
 
 class RegisterSerializer(serializers.ModelSerializer):
     password = serializers.CharField(write_only=True, min_length=8)
-    phone_number = PhoneNumberField(region='NG', allow_blank=True, required=False)
+    phone_number = PhoneNumberField(region="NG", allow_blank=True, required=False)
 
     class Meta:
         model = User
         fields = ["username", "email", "password", "phone_number"]
 
+    def validate_phone_number(self, value):
+        if value in (None, ""):
+            return ""
+
+        raw_value = str(value).strip()
+        if not raw_value:
+            return ""
+        
+        if settings.DEBUG:
+            return raw_value
+
+        try:
+            normalized = normalize_nigerian_phone_number(raw_value)
+        except ValueError as exc:
+            raise serializers.ValidationError(
+                "Enter a valid Nigerian phone number."
+            ) from exc
+
+        return normalized
+
     def create(self, validated_data):
         password = validated_data.pop("password")
-        user = User(username=validated_data['username'], email=validated_data['email'])
-        user.set_password(password)
-        user.is_active = True  # inactive until payment confirmed by admin
-        user.save()
+        phone_number = validated_data.get("phone_number", "")
 
-        # User profile is_active is set to false during sign up until payment has been completed
-        UserProfile.objects.create(user=user, reference_code=generate_reference_code(), phone_number=validated_data.get("phone_number"))
-
-        return user
+        with transaction.atomic():
+            user = User(
+                username=validated_data["username"],
+                email=validated_data["email"],
+            )
+            user.set_password(password)
+            user.is_active = True
+            user.save()
+    
+            try:
+                UserProfile.objects.create(
+                    user=user,
+                    reference_code=generate_reference_code(),
+                    phone_number=phone_number,
+                )
+            except IntegrityError as exc:
+                raise serializers.ValidationError(
+                    {"phone_number": ["A user with this phone number already exists."]}
+                ) from exc
+    
+            return user
 
 
 class ReferenceSerializer(serializers.Serializer):
@@ -43,6 +79,7 @@ class ExistingMemberActivationSerializer(serializers.Serializer):
     phone_number = serializers.CharField()
     email = serializers.EmailField()
     password = serializers.CharField(write_only=True, trim_whitespace=False)
+    username = serializers.CharField()
 
     def validate_phone_number(self, value):
         try:
