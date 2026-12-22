@@ -61,6 +61,7 @@ media/
 # If using environment variables files
 .env
 .env.*
+!.env.example
 
 # Virtual environments
 venv/
@@ -111,6 +112,7 @@ pip-wheel-metadata/
 Group Numbers.xlsx
 
 # Bash scripts
-./restart.sh
+restart.sh
+reset_dev_db.sh
 
 # End of .gitignore
