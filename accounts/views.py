@@ -18,7 +18,7 @@ from .serializers import (
     ReferenceSerializer,
     RegisterSerializer,
 )
-from .utils import generate_reference_code, normalize_nigerian_phone_number
+from .utils import generate_reference_code, normalize_phone_number
 
 from payments.models import Payment
 import logging
@@ -88,7 +88,6 @@ class ExistingMemberActivationView(APIView):
             with transaction.atomic():
                 member = (
                     ExistingMember.objects.select_for_update()
-                    .select_related("user")
                     .filter(phone_number=normalized_phone)
                     .first()
                 )
@@ -99,7 +98,7 @@ class ExistingMemberActivationView(APIView):
                     )
 
                 if member.user is not None:
-                    user = member.user
+                    user = User.objects.select_for_update().filter(existing_member_record=member).first()
                     profile = (
                         UserProfile.objects.select_for_update()
                         .filter(user=user)

@@ -110,4 +110,7 @@ pip-wheel-metadata/
 # Local contact / whitelist imports (PII — do not commit)
 Group Numbers.xlsx
 
+# Bash scripts
+./restart.sh
+
 # End of .gitignore

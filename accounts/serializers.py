@@ -9,7 +9,7 @@ from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 from phonenumber_field.serializerfields import PhoneNumberField
 
 from .models import ExistingMember, UserProfile
-from .utils import generate_reference_code, normalize_nigerian_phone_number
+from .utils import generate_reference_code, normalize_phone_number
 
 User = get_user_model()
 
@@ -34,7 +34,7 @@ class RegisterSerializer(serializers.ModelSerializer):
             return raw_value
 
         try:
-            normalized = normalize_nigerian_phone_number(raw_value)
+            normalized = normalize_phone_number(raw_value)
         except ValueError as exc:
             raise serializers.ValidationError(
                 "Enter a valid Nigerian phone number."
@@ -80,10 +80,11 @@ class ExistingMemberActivationSerializer(serializers.Serializer):
     email = serializers.EmailField()
     password = serializers.CharField(write_only=True, trim_whitespace=False)
     username = serializers.CharField()
+    name = serializers.CharField()
 
     def validate_phone_number(self, value):
         try:
-            return normalize_nigerian_phone_number(value)
+            return normalize_phone_number(value)
         except ValueError as exc:
             raise serializers.ValidationError(str(exc)) from exc
 
@@ -104,7 +105,7 @@ class EmailOrUsernameTokenSerializer(TokenObtainPairSerializer):
         explicit_phone = bool(attrs.get("phone_number"))
         if explicit_phone or "@" not in login_input:
             try:
-                normalized_phone = normalize_nigerian_phone_number(login_input)
+                normalized_phone = normalize_phone_number(login_input)
             except ValueError as exc:
                 if explicit_phone:
                     raise serializers.ValidationError({"phone_number": str(exc)}) from exc

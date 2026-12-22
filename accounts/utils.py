@@ -11,17 +11,21 @@ def generate_reference_code(prefix: str = "ASV-", length: int = 6) -> str:
     return f"{prefix}{code}"
 
 
-def normalize_nigerian_phone_number(value: object) -> str:
+def normalize_phone_number(value: object) -> str:
     phone = str(value).strip()
     if not phone:
         raise ValueError("A phone number is required.")
 
     try:
-        parsed = phonenumbers.parse(phone, "NG")
+        parsed = phonenumbers.parse(phone, None)
     except phonenumbers.NumberParseException as exc:
-        raise ValueError("Enter a valid Nigerian phone number.") from exc
+        try:
+            parsed = phonenumbers.parse(phone, 'NG')
+        except phonenumbers.NumberParseException:
+            raise ValueError("Enter a valid number")
+        
 
-    if not phonenumbers.is_valid_number_for_region(parsed, "NG"):
-        raise ValueError("Enter a valid Nigerian phone number.")
+    if not phonenumbers.is_valid_number(parsed):
+        raise ValueError("Enter a valid phone number.")
 
     return phonenumbers.format_number(parsed, PhoneNumberFormat.E164)

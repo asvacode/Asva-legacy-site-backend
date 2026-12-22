@@ -9,7 +9,7 @@ from openpyxl import Workbook
 from rest_framework.test import APITestCase
 
 from accounts.models import ExistingMember, UserProfile
-from accounts.utils import normalize_nigerian_phone_number
+from accounts.utils import normalize_phone_number
 from cms.models import Team, UserTeam
 from payments.models import Payment
 from payments.services import verify_payment
@@ -41,7 +41,7 @@ class ExistingMemberActivationTests(APITestCase):
         profile = UserProfile.objects.get(user=user)
         self.assertTrue(user.check_password(PASSWORD))
         self.assertTrue(user.is_active)
-        self.assertEqual(normalize_nigerian_phone_number(profile.phone_number), PHONE)
+        self.assertEqual(normalize_phone_number(profile.phone_number), PHONE)
         self.assertTrue(profile.is_active)
         self.member.refresh_from_db()
         self.assertEqual(self.member.user_id, user.pk)

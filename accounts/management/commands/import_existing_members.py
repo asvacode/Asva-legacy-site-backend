@@ -9,7 +9,7 @@ from openpyxl import load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
 
 from accounts.models import ExistingMember, UserProfile
-from accounts.utils import normalize_nigerian_phone_number
+from accounts.utils import normalize_phone_number
 
 
 class Command(BaseCommand):
@@ -66,7 +66,7 @@ class Command(BaseCommand):
                 if value is None or (isinstance(value, str) and not value.strip()):
                     continue
                 try:
-                    normalized = normalize_nigerian_phone_number(
+                    normalized = normalize_phone_number(
                         self._cell_text(value)
                     )
                 except (ValueError, TypeError):
