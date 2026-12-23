@@ -178,7 +178,7 @@ def _create_payment(*, order_id: str, payment_idem_key: str, description: str)->
                 ]
             ).exists():
                 raise PaymentError(
-                    "The payment is currently being processed", status_code=409, code="INFLIGHT"
+                    "The payment is currently being processed", status_code=409, code="IN_FLIGHT"
                 )
 
             payment = Payment.objects.create(
