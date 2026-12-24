@@ -3,28 +3,21 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
-from dataclasses import dataclass
 from decimal import Decimal
+from typing import Sequence
 from urllib.parse import quote
 
 import requests
 from django.conf import settings
+from django.utils.dateparse import parse_datetime
 
 from payments.models import Order, Payment
-from .base import ProviderError
+from .base import PaymentProvider, ProviderError, ProviderResult
 
 logger = logging.getLogger(__name__)
 
 PAYSTACK_BASE_URL = "https://api.paystack.co"
 PAYSTACK_TIMEOUT = 20
-
-
-@dataclass(frozen=True, slots=True)
-class PaystackWebhook:
-    reference: str
-    provider_data: dict[str, object]
-    event_type: str
-    event_id: str
 
 
 def to_subunit(amount: Decimal) -> int:
@@ -114,9 +107,57 @@ def translate_paystack_status(status: str | None) -> Payment.Status | None:
             return None
 
 
+def provider_result_from_data(
+    provider_data: dict[str, object],
+    *,
+    reference: str,
+    event_type: str | None = None,
+    event_id: str | None = None,
+    checkout_value: str | None = None,
+) -> ProviderResult:
+    provider_reference = provider_data.get("reference") or reference
+    if not isinstance(provider_reference, str):
+        provider_reference = str(provider_reference)
+
+    raw_amount = provider_data.get("amount")
+    amount = None
+    if isinstance(raw_amount, (int, float)) and not isinstance(raw_amount, bool):
+        amount = Decimal(str(raw_amount)) / Decimal("100")
+
+    raw_currency = provider_data.get("currency")
+    currency = raw_currency if isinstance(raw_currency, str) else None
+    raw_status = provider_data.get("status")
+    status = (
+        translate_paystack_status(raw_status)
+        if isinstance(raw_status, str)
+        else None
+    )
+    raw_transaction_id = provider_data.get("id")
+    transaction_id = (
+        str(raw_transaction_id) if raw_transaction_id is not None else None
+    )
+    raw_paid_at = provider_data.get("paid_at")
+    paid_at = (
+        parse_datetime(raw_paid_at) if isinstance(raw_paid_at, str) else None
+    )
+
+    return ProviderResult(
+        reference=provider_reference,
+        status=status,
+        amount=amount,
+        currency=currency,
+        transaction_id=transaction_id,
+        paid_at=paid_at,
+        checkout_value=checkout_value,
+        raw=provider_data,
+        event_type=event_type,
+        event_id=event_id,
+    )
+
+
 def parse_webhook(
     *, raw_body: bytes, signature: str, payload: object, secret: str | None = None
-) -> PaystackWebhook | None:
+) -> ProviderResult | None:
     if not verify_signature(raw_body, signature, secret=secret):
         raise ProviderError("Invalid webhook signature.", status_code=401)
     if not isinstance(payload, dict):
@@ -137,24 +178,58 @@ def parse_webhook(
     if not event_type or not reference:
         raise ProviderError("Invalid Paystack webhook payload.")
 
-    if event_type == "charge.dispute.create":
-        provider_data = {**provider_data, "status": "disputed"}
-    elif event_type == "charge.dispute.resolve":
-        provider_data = {
-            **provider_data,
-            "status": (
-                "reversed"
-                if provider_data.get("resolution") == "merchant-accepted"
-                else "success"
-            ),
-        }
     provider_event_identity = provider_data.get("id") or reference
     event_id = f"paystack:{event_type}:{provider_event_identity}"
     if len(event_id) > 255:
         event_id = hashlib.sha256(event_id.encode("utf-8")).hexdigest()
-    return PaystackWebhook(
+    return provider_result_from_data(
+        provider_data,
         reference=reference,
-        provider_data=provider_data,
         event_type=event_type,
         event_id=event_id,
     )
+
+
+def persist_transaction_id(payment: Payment, transaction_id: str) -> None:
+    payment.paystack_transaction_id = transaction_id
+    payment.save(update_fields=["paystack_transaction_id", "updated_at"])
+
+
+class PaystackProvider(PaymentProvider):
+    def initialize(
+        self,
+        *,
+        email: str,
+        amount: Decimal,
+        currency: str,
+        reference: str,
+        channels: Sequence[str] | None = None,
+        purpose: str,
+    ) -> ProviderResult:
+        data, _status_code = paystack_initialize(
+            email=email,
+            amount=amount,
+            currency=currency,
+            reference=reference,
+            channels=channels,
+            purpose=purpose,
+        )
+        return provider_result_from_data(
+            data,
+            reference=reference,
+            checkout_value=data.get("access_code"),
+        )
+
+    def verify(self, reference: str) -> ProviderResult:
+        data, _status_code = paystack_verify(reference)
+        return provider_result_from_data(data, reference=reference)
+
+    def parse_webhook(
+        self, *, raw_body: bytes, signature: str, payload: object
+    ) -> ProviderResult | None:
+        return parse_webhook(
+            raw_body=raw_body, signature=signature, payload=payload
+        )
+
+
+provider = PaystackProvider()
