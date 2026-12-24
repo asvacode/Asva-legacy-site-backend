@@ -2,32 +2,45 @@
 
 # Payments decoupling: step 2 report
 
-## Checkpoint 1 (2a)
+## Checkpoint 1 (2a) and Checkpoint 2 (2b)
 
-**Status:** Provider boundary types added. No call sites changed. Stopped here pending approval; 2b has not started.
+**Status:** Checkpoint 1 (2a) and checkpoint 2 (2b) are complete. No lifecycle call sites were changed. Stopped here pending approval; 2c has not started.
 
 ### Commits made
 
 - `2a: Add provider boundary types`
   - `payments/providers/base.py` — provider protocol, error type, and normalized result.
   - `docs/payments-decoupling/step-2-report.md` — checkpoint report.
+- `2b: Extract Paystack adapter`
+  - `payments/providers/paystack.py` — Paystack HTTP, response handling, status translation, and webhook parsing.
+  - `payments/services.py` — compatibility wrappers and delegation to the adapter.
+  - `payments/utils.py` — compatibility import for status translation.
+  - `docs/payments-decoupling/step-2-report.md` — checkpoint report.
 
-### Symbols moved
+### Symbols moved in 2b
 
-None. This checkpoint only adds types; existing provider and lifecycle functions remain in place.
+- Request handling moved from `services._paystack_request` into `providers.paystack._request`; the old service function remains as a wrapper.
+- `to_subunit` logic moved from `services.to_subunit` into `providers.paystack.to_subunit`; the old service function remains as a wrapper.
+- Initialization payload construction, subaccount selection, HTTP call, and access-code validation moved from `services.paystack_initialize` into `providers.paystack.paystack_initialize`; the old service function remains as a wrapper.
+- Verification URL quoting and HTTP call moved from `services.paystack_verify` into `providers.paystack.paystack_verify`; the old service function remains as a wrapper.
+- Signature HMAC verification moved from `services.verify_signature` into `providers.paystack.verify_signature`; the old service function remains as a wrapper.
+- Paystack status mapping moved from `utils.translate_paystack_status` into `providers.paystack.translate_paystack_status`; `utils` still exports the original name.
+- Webhook signature and envelope validation, event filtering and dispute-status mapping, and event-ID construction moved from `services.process_webhook` into `providers.paystack.parse_webhook`. `services.process_webhook` remains the facade that calls lifecycle application and retains the existing `activate_user_profile` call.
 
 ### Static checks
 
-- `venv/bin/python -m py_compile payments/providers/base.py` — exit 0; no output.
-- `rg` for `requests`, `httpx`, `providers.paystack`, and account imports in `payments/providers/base.py` — no matches.
-- Grep of `payments/services.py` confirmed the existing public functions remain defined: `to_subunit`, `paystack_initialize`, `paystack_verify`, `verify_signature`, `initialize_payment`, `apply_provider_result`, `verify_payment`, and `process_webhook`.
-- No lifecycle module exists yet, so the lifecycle import check is not applicable at this checkpoint.
+- `venv/bin/python -m py_compile payments/providers/base.py payments/providers/paystack.py payments/services.py payments/utils.py payments/tests.py` — exit 0; no output.
+- Grep of `payments/` found Paystack HTTP usage only in `payments/providers/paystack.py`. The `PAYSTACK_SECRET_KEY` alias remains in `services.py` because an existing test patches `payments.services.PAYSTACK_SECRET_KEY`; HMAC and HTTP behavior live in the adapter.
+- Grep of `payments/providers/` found no imports from `accounts/`; `requests` is imported only by `providers/paystack.py`.
+- Grep confirmed old public service names remain referenced/defined: `to_subunit`, `_paystack_request`, `paystack_initialize`, `paystack_verify`, `verify_signature`, `initialize_payment`, `apply_provider_result`, `verify_payment`, and `process_webhook`. `utils.translate_paystack_status` remains importable.
+- `git diff --check` — exit 0; no whitespace errors.
 - No tests, Django management commands, database commands, or package installs were run.
 
 ## Behavior I believe is preserved and why
 
-- Existing runtime behavior is unchanged: no current imports or call sites use the newly added interface yet.
-- Existing view/test imports and public service function signatures remain untouched.
+- Existing view/test imports and public service function signatures remain available; current tests still patch the same service-level initialization and secret names.
+- The adapter retains the existing URL, headers, timeout, request payload, response validation, status mappings, signature algorithm, webhook event filter, dispute resolution mapping, event-ID generation, and error messages/status codes.
+- The lifecycle still receives its existing raw provider data in this checkpoint; normalized `ProviderResult` call-site conversion is deferred to 2c.
 - The result type holds normalized stored-unit `Decimal` amounts, internal `Payment.Status` values, parsed timestamps, and opaque provider metadata. Optional `event_type` and `event_id` fields let a future adapter carry webhook deduplication metadata without lifecycle code interpreting provider payloads.
 - The provider protocol defines initialization, verification, and webhook parsing operations; it does not introduce routes, model changes, or account imports.
 
@@ -40,4 +53,5 @@ None. This checkpoint only adds types; existing provider and lifecycle functions
 
 - No inseparable mixed concern was identified in the map. The next phase can normalize provider responses before passing them to lifecycle code.
 - The existing `Payment.paystack_access_code` and `Payment.paystack_transaction_id` fields must remain unchanged. Their persistence mapping will need to stay outside provider-neutral lifecycle code.
-- `activate_user_profile` remains in its existing `verify_payment` and `process_webhook` call sites; this checkpoint did not touch those functions or `accounts/`.
+- `services.PAYSTACK_SECRET_KEY` remains as a compatibility alias solely for the existing test patch path; the adapter owns outbound HTTP credentials and performs signature verification.
+- `activate_user_profile` remains in its existing `verify_payment` and `process_webhook` call sites; no code under `accounts/` was changed.

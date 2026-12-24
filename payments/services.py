@@ -1,17 +1,15 @@
-import hashlib
-import hmac
 import logging
 import uuid
 from decimal import Decimal
-from urllib.parse import quote
 
-import requests
 from django.db import IntegrityError, transaction
 from django.utils.dateparse import parse_datetime
 from django.contrib.auth.models import User
 from accounts.services import activate_user_profile
 
-from asva_backend.settings import PAYSTACK_SECRET_KEY, PAYSTACK_DEV_CENTER_SUBACCOUNT, PAYSTACK_ACCOUNT_CREATION_SUBACCOUNT
+from asva_backend.settings import PAYSTACK_SECRET_KEY
+from .providers import paystack as paystack_adapter
+from .providers.base import ProviderError
 from .state_machine import (
     OrderStateMachine,
     PaymentStateMachine,
@@ -26,9 +24,6 @@ from .models import (
 from .utils import translate_paystack_status
 
 logger = logging.getLogger(__name__)
-
-PAYSTACK_BASE_URL = "https://api.paystack.co"
-PAYSTACK_TIMEOUT = 20
 
 
 class PaymentError(Exception):
@@ -49,60 +44,41 @@ class PaystackError(PaymentError):
 
 
 def to_subunit(amount: Decimal) -> int:
-    """Convert a major-unit amount (NGN) to kobo."""
-    return int((amount * 100).quantize(Decimal("1")))
+    return paystack_adapter.to_subunit(amount)
 
 
 def _paystack_request(method, path, **kwargs):
-    if not PAYSTACK_SECRET_KEY:
-        raise PaystackError("Paystack is not configured.")
     try:
-        response = requests.request(
-            method,
-            f"{PAYSTACK_BASE_URL}{path}",
-            headers={
-                "Authorization": f"Bearer {PAYSTACK_SECRET_KEY}",
-                "Content-Type": "application/json",
-            },
-            timeout=PAYSTACK_TIMEOUT,
-            **kwargs,
-        )
-        body = response.json()
-    except (requests.RequestException, ValueError) as exc:
-        logger.exception("Paystack request failed: %s %s", method, path)
-        raise PaystackError("Could not reach Paystack. Try again.") from exc
-
-    if not isinstance(body, dict):
-        raise PaystackError("Paystack returned an invalid response.")
-    if response.status_code != 200 or not body.get("status"):
-        raise PaystackError(body.get("message", "Paystack request failed."))
-
-    return (body.get("data") or {}), response.status_code
+        return paystack_adapter._request(method, path, **kwargs)
+    except ProviderError as exc:
+        raise PaystackError(exc.message) from exc
 
 
 def paystack_initialize(*, email, amount, currency, reference, channels=None, purpose: Order.Purpose):
-    payload = {
-        "email": email,
-        "amount": to_subunit(amount),
-        "currency": currency,
-        "reference": reference,
-        "subaccount": PAYSTACK_ACCOUNT_CREATION_SUBACCOUNT if purpose == Order.Purpose.MEMBERSHIP else PAYSTACK_DEV_CENTER_SUBACCOUNT
-    }
-    if channels:
-        payload["channels"] = channels
-    return _paystack_request("POST", "/transaction/initialize", json=payload)
+    try:
+        return paystack_adapter.paystack_initialize(
+            email=email,
+            amount=amount,
+            currency=currency,
+            reference=reference,
+            channels=channels,
+            purpose=purpose,
+        )
+    except ProviderError as exc:
+        raise PaystackError(exc.message) from exc
 
 
 def paystack_verify(reference: str):
-    return _paystack_request("GET", f"/transaction/verify/{quote(reference, safe='')}")
+    try:
+        return paystack_adapter.paystack_verify(reference)
+    except ProviderError as exc:
+        raise PaystackError(exc.message) from exc
 
 
 def verify_signature(raw_body: bytes, signature: str) -> bool:
-    if not PAYSTACK_SECRET_KEY:
-        return False
-    secret = (PAYSTACK_SECRET_KEY or "").encode("utf-8")
-    expected = hmac.new(secret, raw_body, hashlib.sha512).hexdigest()
-    return hmac.compare_digest(expected, signature or "")
+    return paystack_adapter.verify_signature(
+        raw_body, signature, secret=PAYSTACK_SECRET_KEY
+    )
 
 def create_order(
     *,
@@ -265,9 +241,6 @@ def initialize_payment(*, order_id, idempotency_key, description="", channels=No
         channels=channels,
         purpose=order.purpose
     )
-    if not data.get("access_code"):
-        raise PaystackError("Paystack response did not include an access code.")
-
     payment.paystack_access_code = data["access_code"]
     payment.save(update_fields=["paystack_access_code", "updated_at"])
     return payment, created
@@ -428,46 +401,22 @@ def verify_payment(reference):
 
 
 def process_webhook(*, raw_body, signature, payload):
-    if not verify_signature(raw_body, signature):
-        raise PaymentError("Invalid webhook signature.", status_code=401)
-    if not isinstance(payload, dict):
-        raise PaymentError("Invalid Paystack webhook payload.")
-
-    event_type = payload.get("event")
-    provider_data = payload.get("data") or {}
-    if event_type not in {
-        "charge.success",
-        "charge.failed",
-        "charge.dispute.create",
-        "charge.dispute.resolve",
-    }:
+    try:
+        webhook = paystack_adapter.parse_webhook(
+            raw_body=raw_body,
+            signature=signature,
+            payload=payload,
+            secret=PAYSTACK_SECRET_KEY,
+        )
+    except ProviderError as exc:
+        raise PaymentError(exc.message, status_code=exc.status_code) from exc
+    if webhook is None:
         return None
-    if not isinstance(provider_data, dict):
-        raise PaymentError("Invalid Paystack webhook payload.")
-    reference = provider_data.get("reference")
-    if not event_type or not reference:
-        raise PaymentError("Invalid Paystack webhook payload.")
-
-    if event_type == "charge.dispute.create":
-        provider_data = {**provider_data, "status": "disputed"}
-    elif event_type == "charge.dispute.resolve":
-        provider_data = {
-            **provider_data,
-            "status": (
-                "reversed"
-                if provider_data.get("resolution") == "merchant-accepted"
-                else "success"
-            ),
-        }
-    provider_event_identity = provider_data.get("id") or reference
-    event_id = f"paystack:{event_type}:{provider_event_identity}"
-    if len(event_id) > 255:
-        event_id = hashlib.sha256(event_id.encode("utf-8")).hexdigest()
-    result =  apply_provider_result(
-        reference=reference,
-        provider_data=provider_data,
-        event_type=event_type,
-        event_id=event_id,
+    result = apply_provider_result(
+        reference=webhook.reference,
+        provider_data=webhook.provider_data,
+        event_type=webhook.event_type,
+        event_id=webhook.event_id,
     )
     activate_user_profile(result.order)
     return result

@@ -1,0 +1,160 @@
+from __future__ import annotations
+
+import hashlib
+import hmac
+import logging
+from dataclasses import dataclass
+from decimal import Decimal
+from urllib.parse import quote
+
+import requests
+from django.conf import settings
+
+from payments.models import Order, Payment
+from .base import ProviderError
+
+logger = logging.getLogger(__name__)
+
+PAYSTACK_BASE_URL = "https://api.paystack.co"
+PAYSTACK_TIMEOUT = 20
+
+
+@dataclass(frozen=True, slots=True)
+class PaystackWebhook:
+    reference: str
+    provider_data: dict[str, object]
+    event_type: str
+    event_id: str
+
+
+def to_subunit(amount: Decimal) -> int:
+    return int((amount * 100).quantize(Decimal("1")))
+
+
+def _request(method, path, **kwargs):
+    if not settings.PAYSTACK_SECRET_KEY:
+        raise ProviderError("Paystack is not configured.")
+    try:
+        response = requests.request(
+            method,
+            f"{PAYSTACK_BASE_URL}{path}",
+            headers={
+                "Authorization": f"Bearer {settings.PAYSTACK_SECRET_KEY}",
+                "Content-Type": "application/json",
+            },
+            timeout=PAYSTACK_TIMEOUT,
+            **kwargs,
+        )
+        body = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        logger.exception("Paystack request failed: %s %s", method, path)
+        raise ProviderError("Could not reach Paystack. Try again.") from exc
+
+    if not isinstance(body, dict):
+        raise ProviderError("Paystack returned an invalid response.")
+    if response.status_code != 200 or not body.get("status"):
+        raise ProviderError(body.get("message", "Paystack request failed."))
+
+    return (body.get("data") or {}), response.status_code
+
+
+def paystack_initialize(
+    *, email, amount, currency, reference, channels=None, purpose: Order.Purpose
+):
+    payload = {
+        "email": email,
+        "amount": to_subunit(amount),
+        "currency": currency,
+        "reference": reference,
+        "subaccount": (
+            settings.PAYSTACK_ACCOUNT_CREATION_SUBACCOUNT
+            if purpose == Order.Purpose.MEMBERSHIP
+            else settings.PAYSTACK_DEV_CENTER_SUBACCOUNT
+        ),
+    }
+    if channels:
+        payload["channels"] = channels
+    data, status_code = _request(
+        "POST", "/transaction/initialize", json=payload
+    )
+    if not data.get("access_code"):
+        raise ProviderError("Paystack response did not include an access code.")
+    return data, status_code
+
+
+def paystack_verify(reference: str):
+    return _request("GET", f"/transaction/verify/{quote(reference, safe='')}")
+
+
+def verify_signature(
+    raw_body: bytes, signature: str, *, secret: str | None = None
+) -> bool:
+    secret_key = settings.PAYSTACK_SECRET_KEY if secret is None else secret
+    if not secret_key:
+        return False
+    expected = hmac.new(
+        secret_key.encode("utf-8"), raw_body, hashlib.sha512
+    ).hexdigest()
+    return hmac.compare_digest(expected, signature or "")
+
+
+def translate_paystack_status(status: str | None) -> Payment.Status | None:
+    match status:
+        case "pending" | "ongoing" | "processing" | "queued":
+            return Payment.Status.PROCESSING
+        case "failed" | "abandoned":
+            return Payment.Status.FAILED
+        case "reversed":
+            return Payment.Status.REVERSED
+        case "disputed":
+            return Payment.Status.DISPUTED
+        case "success":
+            return Payment.Status.SUCCEEDED
+        case _:
+            return None
+
+
+def parse_webhook(
+    *, raw_body: bytes, signature: str, payload: object, secret: str | None = None
+) -> PaystackWebhook | None:
+    if not verify_signature(raw_body, signature, secret=secret):
+        raise ProviderError("Invalid webhook signature.", status_code=401)
+    if not isinstance(payload, dict):
+        raise ProviderError("Invalid Paystack webhook payload.")
+
+    event_type = payload.get("event")
+    provider_data = payload.get("data") or {}
+    if event_type not in {
+        "charge.success",
+        "charge.failed",
+        "charge.dispute.create",
+        "charge.dispute.resolve",
+    }:
+        return None
+    if not isinstance(provider_data, dict):
+        raise ProviderError("Invalid Paystack webhook payload.")
+    reference = provider_data.get("reference")
+    if not event_type or not reference:
+        raise ProviderError("Invalid Paystack webhook payload.")
+
+    if event_type == "charge.dispute.create":
+        provider_data = {**provider_data, "status": "disputed"}
+    elif event_type == "charge.dispute.resolve":
+        provider_data = {
+            **provider_data,
+            "status": (
+                "reversed"
+                if provider_data.get("resolution") == "merchant-accepted"
+                else "success"
+            ),
+        }
+    provider_event_identity = provider_data.get("id") or reference
+    event_id = f"paystack:{event_type}:{provider_event_identity}"
+    if len(event_id) > 255:
+        event_id = hashlib.sha256(event_id.encode("utf-8")).hexdigest()
+    return PaystackWebhook(
+        reference=reference,
+        provider_data=provider_data,
+        event_type=event_type,
+        event_id=event_id,
+    )
