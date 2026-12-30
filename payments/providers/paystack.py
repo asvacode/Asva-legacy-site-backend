@@ -8,7 +8,7 @@ from typing import Sequence
 from urllib.parse import quote
 
 import requests
-from django.conf import settings
+from asva_backend import settings
 from django.utils.dateparse import parse_datetime
 
 from payments.models import Order, Payment
@@ -21,10 +21,27 @@ PAYSTACK_TIMEOUT = 20
 
 
 def to_subunit(amount: Decimal) -> int:
+    """Convert a Decimal currency amount to its smallest Paystack unit (kobo)."""
     return int((amount * 100).quantize(Decimal("1")))
 
 
 def _request(method, path, **kwargs):
+    """Send an authenticated HTTP request to the Paystack API.
+
+    Raises ``ProviderError`` when Paystack is not configured, the request cannot
+    be completed, or the API returns an invalid or unsuccessful response.
+
+    Args:
+        method: HTTP method to use (for example, ``"GET"`` or ``"POST"``).
+        path: Paystack API path appended to ``PAYSTACK_BASE_URL``.
+        **kwargs: Additional arguments passed to ``requests.request``.
+
+    Returns:
+        A tuple containing the response ``data`` object and HTTP status code.
+
+    Raises:
+        ProviderError: If configuration, network, response, or API validation fails.
+    """
     if not settings.PAYSTACK_SECRET_KEY:
         raise ProviderError("Paystack is not configured.")
     try:
@@ -54,6 +71,7 @@ def _request(method, path, **kwargs):
 def paystack_initialize(
     *, email, amount, currency, reference, channels=None, purpose: Order.Purpose
 ):
+    """Initialize a Paystack transaction and return its payment details."""
     payload = {
         "email": email,
         "amount": to_subunit(amount),
@@ -82,6 +100,7 @@ def paystack_verify(reference: str):
 def verify_signature(
     raw_body: bytes, signature: str, *, secret: str | None = None
 ) -> bool:
+    """ Verifies the signature of a paystack webhook"""
     secret_key = settings.PAYSTACK_SECRET_KEY if secret is None else secret
     if not secret_key:
         return False
@@ -115,6 +134,8 @@ def provider_result_from_data(
     event_id: str | None = None,
     checkout_value: str | None = None,
 ) -> ProviderResult:
+    """Build a normalized provider result from Paystack transaction data."""
+
     provider_reference = provider_data.get("reference") or reference
     if not isinstance(provider_reference, str):
         provider_reference = str(provider_reference)

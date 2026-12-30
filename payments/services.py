@@ -6,8 +6,8 @@ from django.contrib.auth.models import User
 from accounts.services import activate_user_profile
 
 from asva_backend.settings import PAYSTACK_SECRET_KEY
-from . import lifecycle
-from .lifecycle import PaymentError
+import payments.lifecycle as lifecycle
+from payments.lifecycle import PaymentError
 from .providers import paystack as paystack_adapter
 from .providers.base import ProviderError
 from .state_machine import (
@@ -19,7 +19,6 @@ from .models import (
     Order,
     Payment,
 )
-from .utils import translate_paystack_status
 
 
 class PaystackError(PaymentError):
@@ -28,16 +27,6 @@ class PaystackError(PaymentError):
     def __init__(self, message):
         super().__init__(message, status_code=502)
 
-
-def to_subunit(amount: Decimal) -> int:
-    return paystack_adapter.to_subunit(amount)
-
-
-def _paystack_request(method, path, **kwargs):
-    try:
-        return paystack_adapter._request(method, path, **kwargs)
-    except ProviderError as exc:
-        raise PaystackError(exc.message) from exc
 
 
 def paystack_initialize(*, email, amount, currency, reference, channels=None, purpose: Order.Purpose):
@@ -66,108 +55,6 @@ def verify_signature(raw_body: bytes, signature: str) -> bool:
         raw_body, signature, secret=PAYSTACK_SECRET_KEY
     )
 
-def create_order(
-    *,
-    user: User | None=None,
-    guest_email: str|None=None,
-    amount: Decimal,
-    currency: str="NGN",
-    purpose: Order.Purpose,
-    order_idem_key: str,
-) -> tuple[Order, bool]:
-    guest_email = (guest_email or "").strip().lower()
-    currency = (currency or "NGN").upper()
-    try:
-        with transaction.atomic():
-            order = Order.objects.create(
-                user=user,
-                guest_email=guest_email,
-                amount=amount,
-                currency=currency,
-                purpose=purpose,
-                idempotency_key=order_idem_key,
-            )
-        return order, True
-    # some constraint has failed
-    except IntegrityError:
-        try:
-            # check if the order already exists in the database
-          order = Order.objects.get(idempotency_key=order_idem_key)
-        except Order.DoesNotExist:
-            raise PaymentError("Integrity Error when creating order", status_code=409)
-        if (
-            order.user_id != getattr(user, "id", None)
-            or order.guest_email != guest_email
-            or order.amount != amount
-            or order.currency != currency
-            or order.purpose != purpose
-        ):
-            raise PaymentError("Idempotency key already in use.", status_code=409, code="KEY_CONFLICT")
-        return order, False
-
-
-def _create_payment(*, order_id: str, payment_idem_key: str, description: str)->tuple[Payment, bool]:
-    try:
-        with transaction.atomic():
-            order = Order.objects.select_for_update().get(pk=order_id)
-            existing_payment = Payment.objects.filter(
-                idempotency_key=payment_idem_key
-            ).first()
-            if existing_payment:
-                # returns an existing payment, throws an error if th payment returned belongs to another order
-                if existing_payment.order_id != order.pk:
-                    raise PaymentError(
-                        "Idempotency key already in use for another Order.", status_code=409, code="KEY_CONFLICT"
-                    )
-                return existing_payment, False
-
-            if order.status != Order.Status.PENDING:
-                raise PaymentError(
-                    "This Order is ineligible for payments",
-                    status_code=409,
-                    code="INELIGIBLE"
-                )
-            if order.retry_count >= MAX_ORDER_ATTEMPTS:
-                raise PaymentError(
-                    "The max retry attempts for this order has been reached",
-                    status_code=409,
-                    code="EXHAUSTED"
-                )
-            if order.payments.filter(
-                status__in=[
-                    Payment.Status.PENDING,
-                    Payment.Status.PROCESSING,
-                ]
-            ).exists():
-                raise PaymentError(
-                    "The payment is currently being processed", status_code=409, code="IN_FLIGHT"
-                )
-
-            payment = Payment.objects.create(
-                order=order,
-                amount=order.amount,
-                currency=order.currency,
-                status=Payment.Status.PENDING,
-                idempotency_key=payment_idem_key,
-                reference=uuid.uuid4().hex,
-                description=description,
-            )
-            order.retry_count += 1
-            order.save(update_fields=["retry_count", "updated_at"])
-        return payment, True
-    except Order.DoesNotExist as exc:
-        raise PaymentError("Order not found.", status_code=404) from exc
-    except IntegrityError as exc:
-        try:
-            payment = Payment.objects.get(idempotency_key=payment_idem_key)
-        except Payment.DoesNotExist:
-            raise PaymentError(
-                "Integrity Error when creating payment", status_code=409
-            ) from exc
-        if payment.order_id != order_id:
-            raise PaymentError("Idempotency key already in use.", status_code=409)
-        return payment, False
-
 
 def _mark_payment_processing(payment: Payment):
     with transaction.atomic():
@@ -192,6 +79,18 @@ def _mark_payment_processing(payment: Payment):
             )
         return payment
 
+def create_order(
+    *,
+    user: User | None=None,
+    guest_email: str|None=None,
+    amount: Decimal,
+    currency: str="NGN",
+    purpose: Order.Purpose,
+    order_idem_key: str,
+) -> tuple[Order, bool]:
+    order, created = lifecycle.create_order(user, guest_email, amount, currency, purpose, order_idem_key)
+    return order, created
+
 
 def initialize_payment(*, order_id, idempotency_key, description="", channels=None):
     try:
@@ -202,7 +101,7 @@ def initialize_payment(*, order_id, idempotency_key, description="", channels=No
     if not email:
         raise PaymentError("An email address is required to initialize this payment.")
 
-    payment, created = _create_payment(
+    payment, created = lifecycle._create_payment(
         order_id=order_id,
         payment_idem_key=idempotency_key,
         description=description,
