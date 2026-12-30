@@ -8,6 +8,8 @@ Checkpoint 1 was not committed separately. It added `payments/registry.py`; no c
 
 ## Checkpoint 2: Dispatch Wired, No Membership Handler
 
+Commit: `dc22552` (`refactor(payments): dispatch lifecycle handlers`). It contains the registry, payment lifecycle/service changes, and this report. Checkpoint 1 was included; it was not committed separately.
+
 `mark_payment_succeeded` now dispatches handlers for `payment.order.purpose`, and both verification and webhook processing call it after `lifecycle.apply_provider_result` returns. The membership handler is not registered yet, so membership activation is temporarily absent until checkpoint 3.
 
 ### Static Checks
@@ -30,9 +32,23 @@ Membership activation is temporarily not dispatched because no handler is regist
 
 That import is exclusively in the deprecated manual-claim path, which is out of scope and must remain untouched. No alternative was applied because it would require changing that protected path.
 
+## Checkpoint 3: Membership Handler Registered
+
+Checkpoint 3 is committed as `refactor(accounts): register membership payment handler`. `accounts.handlers.handle_membership_payment` delegates to the unchanged `activate_user_profile(order)`, and `AccountsConfig.ready()` registers it for `Order.Purpose.MEMBERSHIP`. `INSTALLED_APPS` contains `"accounts"`, so Django loads the app config through its existing app entry.
+
+### Static Checks
+
+- `venv/bin/python -m py_compile accounts/apps.py accounts/handlers.py payments/registry.py payments/lifecycle.py payments/services.py`: passed (no output).
+- Workspace grep for `from accounts|import accounts` under `payments/`: still finds only `payments/serializers.py` in the protected manual-claim serializer.
+- Workspace grep for `activate_user_profile` under `payments/`: no matches.
+- Handler reachability: `accounts/handlers.py` is imported from `AccountsConfig.ready()`, and `"accounts"` is present in `INSTALLED_APPS`.
+- No tests or database commands were run.
+
+### Behavior and Open Items
+
+Membership activation is again dispatched unconditionally after provider-result application, including on duplicate webhooks. The existing success, membership-purpose, user/profile, and idempotence guards remain in `activate_user_profile`. The payment refresh addresses the previously suspected stale related-order state, but it has not been runtime-verified. No additional suspected bugs were identified during this checkpoint.
+
 ### Files
 
-- Added `payments/registry.py`.
-- Updated `payments/lifecycle.py`.
-- Updated `payments/services.py`.
-- Updated `docs/payments-decoupling/step-3-report.md`.
+- Checkpoint 2 commit `dc22552`: added `payments/registry.py`; updated `payments/lifecycle.py`, `payments/services.py`, and this report.
+- Checkpoint 3 commit `refactor(accounts): register membership payment handler`: added `accounts/handlers.py`; updated `accounts/apps.py` and this report.
