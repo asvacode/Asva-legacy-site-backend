@@ -3,7 +3,6 @@ from decimal import Decimal
 
 from django.db import IntegrityError, transaction
 from django.contrib.auth.models import User
-from accounts.services import activate_user_profile
 
 from asva_backend.settings import PAYSTACK_SECRET_KEY
 import payments.lifecycle as lifecycle
@@ -161,7 +160,7 @@ def verify_payment(reference):
         event_type="verify",
         persist_transaction_id=paystack_adapter.persist_transaction_id,
     )
-    activate_user_profile(result.order) # activates user profile if order was a membership order
+    lifecycle.mark_payment_succeeded(result, provider_result)
     return result
 
 
@@ -184,5 +183,5 @@ def process_webhook(*, raw_body, signature, payload):
         event_id=provider_result.event_id,
         persist_transaction_id=paystack_adapter.persist_transaction_id,
     )
-    activate_user_profile(result.order)
+    lifecycle.mark_payment_succeeded(result, provider_result)
     return result

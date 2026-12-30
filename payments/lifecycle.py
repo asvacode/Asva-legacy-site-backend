@@ -10,6 +10,7 @@ from django.contrib.auth.models import User
 
 from .models import MAX_ORDER_ATTEMPTS, Order, Payment, ProcessedProviderEvent
 from .providers.base import ProviderResult
+from .registry import get_handlers
 from .state_machine import (
     OrderStateMachine,
     PaymentStateMachine,
@@ -186,7 +187,14 @@ def apply_provider_result(
         }:
             order = Order.objects.select_for_update().get(pk=payment.order_id)
             recalculate_order(order)
+            payment.refresh_from_db()
         return payment
+
+
+def mark_payment_succeeded(payment: Payment, result: ProviderResult) -> None:
+    order = payment.order
+    for handler in get_handlers(order.purpose):
+        handler(order, payment, result)
 
 
 def create_order(
