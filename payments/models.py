@@ -60,6 +60,13 @@ class Order(models.Model):
                 ),
                 name="idem_succeeded_status_unique_constraint"
             ),
+            models.CheckConstraint(
+                condition=~Q(
+                    purpose="MEMBERSHIP",
+                    user__isnull=True,
+                ),
+                name="membership_order_requires_user",
+            ),
         ]
 
     def __str__(self) -> str:

@@ -24,6 +24,18 @@ class OrderCreateSerializer(serializers.Serializer):
 
     def validate(self, attrs):
         request = self.context["request"]
+        if attrs["purpose"] == Order.Purpose.MEMBERSHIP:
+            if "guest_email" in self.initial_data:
+                raise serializers.ValidationError(
+                    {"guest_email": "Membership orders cannot include guest_email."}
+                )
+            for field in ("user", "user_id"):
+                if field in self.initial_data:
+                    raise serializers.ValidationError(
+                        {field: "Membership orders use the authenticated user."}
+                    )
+            return attrs
+
         if not request.user.is_authenticated and not attrs.get("guest_email"):
             raise serializers.ValidationError(
                 {"guest_email": "Email is required for guest checkout."}
