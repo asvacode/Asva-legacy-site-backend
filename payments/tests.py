@@ -44,7 +44,7 @@ class OrderCheckoutTests(TestCase):
             "/api/payments/orders",
             {
                 "amount": "125.50",
-                "purpose": Order.Purpose.MEMBERSHIP,
+                "purpose": Order.Purpose.EVENT_TICKET,
                 "idempotency_key": "guest-order-key",
                 "guest_email": "guest@example.com",
             },

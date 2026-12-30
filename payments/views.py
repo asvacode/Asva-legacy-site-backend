@@ -106,16 +106,34 @@ class CreateOrderView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def post(self, request, *args, **kwargs):
+        if (
+            request.data.get("purpose") == Order.Purpose.MEMBERSHIP
+            and not request.user.is_authenticated
+        ):
+            return Response(
+                {"detail": "Authentication credentials were not provided."},
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+
         serializer = OrderCreateSerializer(
             data=request.data, context={"request": request}
         )
         serializer.is_valid(raise_exception=True)
         order_data = serializer.validated_data
-        user = request.user if request.user.is_authenticated else None
+        is_membership = order_data["purpose"] == Order.Purpose.MEMBERSHIP
+        user = (
+            request.user
+            if is_membership or request.user.is_authenticated
+            else None
+        )
         try:
             order, created = services.create_order(
                 user=user,
-                guest_email=order_data.get("guest_email", "") if user is None else "",
+                guest_email=(
+                    order_data.get("guest_email", "")
+                    if user is None and not is_membership
+                    else ""
+                ),
                 amount=order_data["amount"],
                 currency=order_data["currency"],
                 purpose=order_data["purpose"],
